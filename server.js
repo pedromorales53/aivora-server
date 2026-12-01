@@ -795,6 +795,13 @@ app.get("/stats", (req, res) => {
   });
 });
 
+// ─────────────────────────────────────────────────────────────
+// 🧾 FACTURAS (producto aparte, ver facturas.js)
+// ─────────────────────────────────────────────────────────────
+const facturas = require("./facturas");
+facturas.init({ DATA_DIR, WHATSAPP_TOKEN, PHONE_NUMBER_ID, ANTHROPIC_API_KEY, VISION_MODEL, STATS_TOKEN, sendRaw: (to, p) => sendRaw(to, p) });
+facturas.mountRoutes(app);
+
 // /logs?token=...&file=missed|symptoms|resolved|interactions|events|interest&limit=100
 // → lee los .jsonl directo desde el navegador, sin entrar a Railway
 const LOG_FILES = {
@@ -830,7 +837,14 @@ app.post("/webhook", (req, res) => {
   res.status(200).send("EVENT_RECEIVED");
   const message = req.body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
   if (!message) return; // status updates → ignore
-  setImmediate(() => handleInteraction(message));
+  setImmediate(() => {
+    // 🧾 Facturas es un producto aparte: si el mensaje es suyo, el diagnóstico no lo ve
+    if (facturas.claims(message.from, message)) {
+      logInteraction(message.from, message.text?.body || "", message.type || "text", { product: "facturas" });
+      return facturas.handle(message.from, message, safeSend).catch(e => console.error("🧾 error:", e.message));
+    }
+    handleInteraction(message);
+  });
 });
 
 // ─────────────────────────────────────────────────────────────
@@ -1005,7 +1019,7 @@ async function readImageCodes(mediaId) {
 
     const r = await axios.post("https://api.anthropic.com/v1/messages", {
       model: VISION_MODEL,
-      max_tokens: 200,
+      max_tokens: 2000, // Haiku 5.5 razona antes de responder; con 200 el JSON salía cortado
       messages: [{ role: "user", content: [
         { type: "image", source: { type: "base64", media_type: mediaType, data } },
         { type: "text", text:
@@ -1176,6 +1190,20 @@ async function handleFixDescription(from, text, state) {
 // ─────────────────────────────────────────────────────────────
 // 🔹 SEND HELPER
 // ─────────────────────────────────────────────────────────────
+// Envía cualquier tipo de mensaje (documento, imagen…); safeSend es el caso de texto
+async function sendRaw(to, payload) {
+  if (to.startsWith("52") && to.length === 12) to = "521" + to.slice(2);
+  try {
+    await axios.post(
+      `https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+      { messaging_product: "whatsapp", to, ...payload },
+      { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }, timeout: 8000 }
+    );
+  } catch (err) {
+    console.error("❌ Send Error:", err.response?.data || err.message);
+  }
+}
+
 async function safeSend(to, body) {
   if (to.startsWith("52") && to.length === 12) {
     to = "521" + to.slice(2);
